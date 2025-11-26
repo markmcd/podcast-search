@@ -220,7 +220,7 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="Number of episodes to process (0 for all)")
     parser.add_argument("--store", default="Podcasts", help="Name of the File Search Store")
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary audio and transcript files")
-    parser.add_argument("--validate", action="store_true", help="Validate transcript and retry with better models if needed")
+    parser.add_argument("--skip-validation", dest="validate", action="store_false", default=True, help="Skip validation of transcript and retrying with better models if needed (validation is on by default)")
     parser.add_argument("--workers", type=int, default=4, help="Number of parallel workers")
     args = parser.parse_args()
 
