@@ -37,21 +37,22 @@ def download_audio(url, filename):
     print(f"Downloaded {filename}")
     return filename
 
-def transcribe_audio(client, audio_path):
-    print(f"Uploading {audio_path} for transcription...")
+def upload_audio(client, audio_path):
+    print(f"Uploading {audio_path}...")
     audio_file = client.files.upload(file=audio_path)
     
-    print("Waiting for file processing...")
     while audio_file.state.name == "PROCESSING":
         time.sleep(1)
         audio_file = client.files.get(name=audio_file.name)
     
     if audio_file.state.name == "FAILED":
         raise Exception("Audio file processing failed")
+    return audio_file
 
-    print("Transcribing...")
+def generate_transcript(client, audio_file, model='gemini-2.5-flash-lite'):
+    print(f"Transcribing with {model}...")
     response = client.models.generate_content(
-        model='gemini-2.5-flash-lite',
+        model=model,
         contents=[
             types.Content(
                 role="user",
@@ -67,6 +68,25 @@ def transcribe_audio(client, audio_path):
     )
     return response.text
 
+def validate_transcript(client, transcript):
+    print("Validating transcript...")
+    try:
+        response = client.models.generate_content(
+            model='gemini-2.5-flash-lite',
+            contents=[
+                "You are a Quality Assurance system. Check the following podcast transcript for severe issues indicating a model failure. specifically look for:\n1. Infinite loops (repeated phrases/sentences over and over).\n2. Large sections of garbled text or gibberish.\n\nIgnore normal speech disfluencies or minor transcription errors.\n\nRespond ONLY with 'OK' if it passes, or 'BAD' if it fails.\n\nTranscript:\n",
+                transcript
+            ]
+        )
+        if 'BAD' in response.text.upper():
+            print("Validation failed.")
+            return False
+        print("Validation passed.")
+        return True
+    except Exception as e:
+        print(f"Validation error: {e}. Proceeding anyway.")
+        return True
+
 def create_or_get_store(client, store_name):
     for store in client.file_search_stores.list():
         if store.display_name == store_name:
@@ -80,7 +100,7 @@ def get_existing_episodes(client, store_name):
             existing_episodes.add(doc.display_name)
     return existing_episodes
 
-def process_episode(client, store_name, feed_info, ep, i, keep_temp, existing_episodes):
+def process_episode(client, store_name, feed_info, ep, i, keep_temp, existing_episodes, validate=False):
     if ep.title in existing_episodes:
         print(f"Episode '{ep.title}' already exists in store. Skipping.")
         return
@@ -102,7 +122,29 @@ def process_episode(client, store_name, feed_info, ep, i, keep_temp, existing_ep
     transcript_filename = f"transcript_{i}.txt"
     try:
         download_audio(audio_url, audio_filename)
-        transcript = transcribe_audio(client, audio_filename)
+        audio_file = upload_audio(client, audio_filename)
+
+        models_to_try = ['gemini-2.5-flash-lite']
+        if validate:
+            models_to_try = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro']
+
+        transcript = None
+        for model in models_to_try:
+            try:
+                transcript = generate_transcript(client, audio_file, model=model)
+                if not validate:
+                    break
+                if validate_transcript(client, transcript):
+                    break
+                print(f"Transcript failed validation with {model}.")
+                transcript = None
+            except Exception as e:
+                # TODO: This exception is too broad.
+                print(f"Transcription failed with {model}: {e}")
+
+        if not transcript:
+            print(f"Failed to generate a valid transcript for {ep.title}")
+            return
         
         with open(transcript_filename, 'w') as f:
             f.write(f"Title: {ep.title}\n")
@@ -178,6 +220,7 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="Number of episodes to process (0 for all)")
     parser.add_argument("--store", default="Podcasts", help="Name of the File Search Store")
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary audio and transcript files")
+    parser.add_argument("--skip-validation", dest="validate", action="store_false", default=True, help="Skip validation of transcript and retrying with better models if needed (validation is on by default)")
     parser.add_argument("--workers", type=int, default=4, help="Number of parallel workers")
     args = parser.parse_args()
 
@@ -198,7 +241,7 @@ def main():
                 continue
             
             futures.append(
-                executor.submit(process_episode, client, store.name, feed_info, ep, i, args.keep_temp, existing_episodes)
+                executor.submit(process_episode, client, store.name, feed_info, ep, i, args.keep_temp, existing_episodes, args.validate)
             )
         
         for future in concurrent.futures.as_completed(futures):
